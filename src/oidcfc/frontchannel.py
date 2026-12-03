@@ -43,7 +43,7 @@ def limits(profile=DEFAULT_PROFILE):
     """Return the caps that a plan under this profile must obey."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_clients": entry["max_clients"],
@@ -53,7 +53,32 @@ def limits(profile=DEFAULT_PROFILE):
 
 
 def _unquote(text):
-    return text
+    """Decode one application/x-www-form-urlencoded token strictly.
+
+    ``+`` stands for a space and every ``%`` must introduce exactly two
+    hexadecimal digits; anything else is a malformed escape.
+    """
+    chars = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "+":
+            chars.append(" ")
+            index += 1
+        elif char == "%":
+            if index + 2 >= length:
+                raise ValueError(ERROR)
+            high = text[index + 1]
+            low = text[index + 2]
+            if high not in HEX_DIGITS or low not in HEX_DIGITS:
+                raise ValueError(ERROR)
+            chars.append(chr(int(high + low, 16)))
+            index += 3
+        else:
+            chars.append(char)
+            index += 1
+    return "".join(chars)
 
 
 def parse_logout_request(query):
@@ -69,11 +94,15 @@ def parse_logout_request(query):
     if not body:
         raise ValueError(ERROR)
     found = {}
+    seen = set()
     for segment in body.split("&"):
         if not segment or "=" not in segment:
             raise ValueError(ERROR)
         key, _, value = segment.partition("=")
         name = _unquote(key)
+        if name in seen:
+            raise ValueError(ERROR)
+        seen.add(name)
         if name not in ("iss", "sid", "client_id"):
             continue
         found[name] = _unquote(value)
@@ -120,6 +149,8 @@ def _check_uri(value):
         raise ValueError(ERROR)
     if not text.isascii() or not text.startswith("https://") or "#" in text:
         raise ValueError(ERROR)
+    if text.count("?") > 1:
+        raise ValueError(ERROR)
     host = text[8:].split("/", 1)[0]
     if not host or "@" in host or host != host.lower():
         raise ValueError(ERROR)
@@ -137,21 +168,27 @@ def _check_request(request, caps):
 
 
 def canonical_clients(clients):
-    """Order clients by identifier and fold repeated registrations."""
+    """Order clients by identifier and fold repeated registrations.
+
+    Two registrations for the same client identifier must agree on the
+    front-channel logout URI; a disagreement poisons the whole registry.
+    """
     table = {}
     for entry in clients:
         client_id = _check_client_id(entry["client_id"])
         uri = _check_uri(entry["frontchannel_logout_uri"])
-        redirects = sorted({_check_uri(item) for item in entry.get("post_logout_redirect_uris", [])})
-        record = {
+        redirects = {_check_uri(item) for item in entry.get("post_logout_redirect_uris", [])}
+        if client_id in table:
+            existing = table[client_id]
+            if existing["frontchannel_logout_uri"] != uri:
+                raise ValueError(ERROR)
+            redirects.update(existing["post_logout_redirect_uris"])
+        table[client_id] = {
             "client_id": client_id,
             "frontchannel_logout_uri": uri,
-            "post_logout_redirect_uris": redirects,
+            "post_logout_redirect_uris": sorted(redirects),
         }
-        if client_id in table and table[client_id]["frontchannel_logout_uri"] == uri:
-            continue
-        table[client_id] = record
-    return [table[key] for key in sorted(table, key=lambda key: table[key]["frontchannel_logout_uri"])]
+    return [table[key] for key in sorted(table)]
 
 
 def bind_session(request, registry, now):
@@ -162,7 +199,7 @@ def bind_session(request, registry, now):
     session = registry["sessions"].get(sid)
     if session is None:
         return {"sid": sid, "expired": False, "clients": []}
-    if session["expires_at"] < now:
+    if session["expires_at"] <= now:
         return {"sid": sid, "expired": True, "clients": []}
     wanted = list(session["client_ids"])
     if request["client_id"] is not None:
@@ -180,10 +217,10 @@ def render_url(client, request, cap=None):
     url = "%s%siss=%s&sid=%s" % (
         uri,
         separator,
-        request["iss"],
-        request["sid"] or "",
+        quote(request["iss"], safe=""),
+        quote(request["sid"] or "", safe=""),
     )
-    if len(url) > limit + 512:
+    if len(url) > limit:
         raise ValueError(ERROR)
     return url
 
@@ -252,8 +289,6 @@ def logout_plan(query, registry, now, profile=DEFAULT_PROFILE):
         return result
     result["stage"] = "bind"
     attempted.append("bind")
-    result["sid"] = request["sid"]
-    result["iframes"] = []
     bound = bind_session(request, {"clients": clients, "sessions": registry["sessions"]}, now)
     if bound["expired"]:
         result["reason"] = "expired_session"
